@@ -1,0 +1,6 @@
+{
+  "name": "Fikih Munakahat — Kuis Interaktif ASAS",
+  "description": "Platform kuis interaktif Fikih Munakahat (Kitab Nikah sampai Talak & Rujuk) dengan sistem skor kombo, analisis dalil shahih, dan simulasi ujian ASAS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
