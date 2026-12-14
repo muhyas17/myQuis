@@ -34,6 +34,10 @@ const STAGE_LABELS = [
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E'];
 const DIFFICULTIES: DifficultyLevel[] = ['Dasar', 'Menengah', 'HOTS C4-C6'];
+const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL || '').replace(
+  /\/$/,
+  ''
+);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -115,10 +119,22 @@ export function DeckCreatorView({
     }
   );
 
+  const [isStaticPagesOnly, setIsStaticPagesOnly] = useState(false);
+
   const unmountedRef = useRef(false);
   useEffect(() => {
     unmountedRef.current = false;
+    const hostTimer = window.setTimeout(() => {
+      if (
+        typeof window !== 'undefined' &&
+        window.location.hostname.endsWith('github.io') &&
+        !API_BASE_URL
+      ) {
+        setIsStaticPagesOnly(true);
+      }
+    }, 0);
     return () => {
+      window.clearTimeout(hostTimer);
       unmountedRef.current = true;
     };
   }, []);
@@ -209,6 +225,19 @@ export function DeckCreatorView({
       return;
     }
 
+    const isMissingStaticBackend =
+      isStaticPagesOnly ||
+      (typeof window !== 'undefined' &&
+        window.location.hostname.endsWith('github.io') &&
+        !API_BASE_URL);
+
+    if (isMissingStaticBackend) {
+      setErrorMsg(
+        'Mode GitHub Pages hanya menyajikan web statis tanpa server AI lokal. Gunakan "Buat Paket Manual (Tanpa Dokumen)" di bawah untuk menyusun soal langsung, atau hubungkan URL backend aktif melalui variabel NEXT_PUBLIC_API_BASE_URL saat build.'
+      );
+      return;
+    }
+
     setIsGenerating(true);
     setStageIndex(0);
     setStageMessage('Mengunggah dokumen ke server myQuis...');
@@ -236,7 +265,7 @@ export function DeckCreatorView({
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const candidate = await fetchWithTimeout(
-            '/api/decks/generate',
+            `${API_BASE_URL}/api/decks/generate`,
             {
               method: 'POST',
               body: buildFormData(),
@@ -361,7 +390,7 @@ export function DeckCreatorView({
         let pollRes: Response;
         try {
           pollRes = await fetchWithTimeout(
-            `/api/decks/generate?jobId=${encodeURIComponent(jobId)}`,
+            `${API_BASE_URL}/api/decks/generate?jobId=${encodeURIComponent(jobId)}`,
             { method: 'GET', cache: 'no-store' },
             15_000
           );
@@ -571,6 +600,24 @@ export function DeckCreatorView({
           onSubmit={handleSubmitGenerate}
           className="mt-6 rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 space-y-6"
         >
+          {isStaticPagesOnly && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3.5 text-xs sm:text-sm text-amber-950 leading-relaxed">
+              <p className="font-semibold text-amber-900">
+                Mode Statis GitHub Pages Aktif
+              </p>
+              <p className="mt-1 text-amber-800">
+                GitHub Pages hanya menghosting file statis tanpa server AI. Anda
+                tetap dapat menggunakan{' '}
+                <strong>Buat Paket Manual (Tanpa Dokumen)</strong>, latihan kuis,
+                ringkasan materi, dan cadangan JSON secara penuh. Untuk
+                mengaktifkan penyusunan otomatis dari PDF di GitHub Pages, atur
+                variabel repositori{' '}
+                <code className="font-mono text-xs">NEXT_PUBLIC_API_BASE_URL</code>{' '}
+                ke alamat server API myQuis Anda.
+              </p>
+            </div>
+          )}
+
           {/* Dropzone */}
           <div>
             <span className="block text-xs font-semibold text-slate-700 mb-2">

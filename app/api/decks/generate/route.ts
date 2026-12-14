@@ -19,6 +19,46 @@ export const maxDuration = 120;
 const MAX_TEXT_CHARS = 220_000;
 const JOB_TTL_MS = 30 * 60 * 1000;
 
+function getCorsHeaders(req: NextRequest): Record<string, string> {
+  const origin = req.headers.get('origin')?.trim() || '';
+  if (!origin) return {};
+
+  const allowedOriginEnv = (process.env.ALLOWED_ORIGIN || '').trim().replace(/\/$/, '');
+  const isGithubPagesOrigin = /^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin);
+  const isLocalDevOrigin =
+    origin === 'http://localhost:3000' || origin === 'http://127.0.0.1:3000';
+
+  if (
+    isGithubPagesOrigin ||
+    isLocalDevOrigin ||
+    (allowedOriginEnv && origin === allowedOriginEnv)
+  ) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      Vary: 'Origin',
+    };
+  }
+
+  return { Vary: 'Origin' };
+}
+
+function jsonWithCors(
+  req: NextRequest,
+  body: unknown,
+  options?: { status?: number; noStore?: boolean }
+) {
+  const headers: Record<string, string> = {
+    ...getCorsHeaders(req),
+    ...(options?.noStore ? { 'Cache-Control': 'no-store' } : {}),
+  };
+  return NextResponse.json(body, {
+    status: options?.status ?? 200,
+    headers,
+  });
+}
+
 export interface DeckGenerationJob {
   jobId: string;
   status: 'processing' | 'done' | 'error';
@@ -436,27 +476,37 @@ async function runBackgroundJob(params: {
   }
 }
 
+export async function OPTIONS(req: NextRequest) {
+  return new NextResponse(null, {
+    status: 204,
+    headers: getCorsHeaders(req),
+  });
+}
+
 export async function GET(req: NextRequest) {
   const jobId = req.nextUrl.searchParams.get('jobId')?.trim() || '';
   if (!jobId) {
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       { error: 'Parameter jobId wajib disertakan.' },
-      { status: 400, headers: { 'Cache-Control': 'no-store' } }
+      { status: 400, noStore: true }
     );
   }
 
   const job = getJobStore().get(jobId);
   if (!job) {
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       {
         error:
           'Sesi pemrosesan dokumen tidak ditemukan atau server baru saja dimulai ulang. Silakan klik "Susun Bank Soal dari Dokumen" kembali.',
       },
-      { status: 404, headers: { 'Cache-Control': 'no-store' } }
+      { status: 404, noStore: true }
     );
   }
 
-  return NextResponse.json(
+  return jsonWithCors(
+    req,
     {
       jobId: job.jobId,
       status: job.status,
@@ -465,14 +515,15 @@ export async function GET(req: NextRequest) {
       deck: job.deck,
       error: job.error,
     },
-    { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    { status: 200, noStore: true }
   );
 }
 
 export async function POST(req: NextRequest) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       {
         error:
           'GEMINI_API_KEY belum dikonfigurasi di server. Tambahkan GEMINI_API_KEY melalui panel Secrets AI Studio terlebih dahulu.',
@@ -485,7 +536,8 @@ export async function POST(req: NextRequest) {
   try {
     formData = await req.formData();
   } catch {
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       {
         error:
           'Permintaan unggahan tidak terbaca (pastikan ukuran file di bawah 15 MB dan format .pdf, .txt, atau .md).',
@@ -496,7 +548,8 @@ export async function POST(req: NextRequest) {
 
   const fileEntry = formData.get('file');
   if (!(fileEntry instanceof File)) {
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       {
         error: 'File dokumen wajib dipilih sebelum membuat paket kuis.',
       },
@@ -511,7 +564,7 @@ export async function POST(req: NextRequest) {
   });
 
   if (!validation.ok) {
-    return NextResponse.json({ error: validation.error }, { status: 400 });
+    return jsonWithCors(req, { error: validation.error }, { status: 400 });
   }
 
   const customTitle = sanitizeOptionalInput(formData.get('title'));
@@ -541,7 +594,8 @@ export async function POST(req: NextRequest) {
   } else {
     const rawText = (await fileEntry.text()).trim();
     if (rawText.length < 40) {
-      return NextResponse.json(
+      return jsonWithCors(
+        req,
         {
           error:
             'Isi teks dokumen terlalu singkat (kurang dari 40 karakter) untuk disusun menjadi paket soal.',
@@ -588,14 +642,15 @@ export async function POST(req: NextRequest) {
       fileName: validation.meta.fileName,
     });
 
-    return NextResponse.json(
+    return jsonWithCors(
+      req,
       {
         jobId,
         status: 'processing',
         step: 0,
         message: initialMessage,
       },
-      { status: 202, headers: { 'Cache-Control': 'no-store' } }
+      { status: 202, noStore: true }
     );
   }
 
@@ -608,19 +663,17 @@ export async function POST(req: NextRequest) {
       fileName: validation.meta.fileName,
       onProgress: () => {},
     });
-    return NextResponse.json(
-      { deck },
-      { status: 200, headers: { 'Cache-Control': 'no-store' } }
-    );
+    return jsonWithCors(req, { deck }, { status: 200, noStore: true });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (rawMsg.startsWith('USER_FACING:')) {
-      return NextResponse.json(
+      return jsonWithCors(
+        req,
         { error: rawMsg.slice('USER_FACING:'.length) },
         { status: 500 }
       );
     }
     const mapped = mapGeminiError(err);
-    return NextResponse.json({ error: mapped.message }, { status: mapped.status });
+    return jsonWithCors(req, { error: mapped.message }, { status: mapped.status });
   }
 }
