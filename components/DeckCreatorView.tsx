@@ -241,7 +241,7 @@ export function DeckCreatorView({
               method: 'POST',
               body: buildFormData(),
             },
-            60_000
+            125_000
           );
           if (
             attempt === 0 &&

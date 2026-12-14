@@ -559,8 +559,13 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // Default async job mode: returns immediately (<300ms) so mobile WebViews, nginx, and HTTP/2 proxies never drop long-lived POST streams
-  const jobMode = String(formData.get('mode') ?? 'job').toLowerCase();
+  // Default async job mode on persistent Node servers (Cloud Run/AI Studio/Railway/Render);
+  // automatically use sync JSON on stateless serverless functions (Vercel/Netlify) where background jobs don't share memory across requests.
+  const isServerlessStateless =
+    process.env.VERCEL === '1' || process.env.NETLIFY === 'true';
+  const jobMode = isServerlessStateless
+    ? 'sync'
+    : String(formData.get('mode') ?? 'job').toLowerCase();
   if (jobMode !== 'sync') {
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     const now = Date.now();
