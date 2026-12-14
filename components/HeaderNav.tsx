@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { Menu, Plus, X } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type AppScreen =
   | 'home'
@@ -33,7 +34,7 @@ export function HeaderNav({ currentScreen, onNavigate }: HeaderNavProps) {
   };
 
   return (
-    <header className="sticky top-0 z-40 border-b border-slate-200 bg-white">
+    <header className="no-print sticky top-0 z-40 border-b border-slate-200 bg-white">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
         {/* Zone 1: Single text element wordmark */}
         <button
@@ -128,6 +129,9 @@ export function HeaderNav({ currentScreen, onNavigate }: HeaderNavProps) {
               </button>
             );
           })}
+          <div className="pt-2 border-t border-slate-100 mt-1">
+            <PWAInstallButton />
+          </div>
         </nav>
       )}
     </header>

@@ -14,10 +14,13 @@ import {
 } from '@/lib/deck-generator';
 
 export const dynamic = 'force-dynamic';
-export const maxDuration = 120;
+export const maxDuration = 60;
 
 const MAX_TEXT_CHARS = 220_000;
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB
 const JOB_TTL_MS = 30 * 60 * 1000;
+const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 jam
+const RATE_LIMIT_MAX_REQUESTS = 15; // Sedang untuk kelas: 15/jam/IP
 
 function getCorsHeaders(req: NextRequest): Record<string, string> {
   const origin = req.headers.get('origin')?.trim() || '';
@@ -37,6 +40,8 @@ function getCorsHeaders(req: NextRequest): Record<string, string> {
       'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Expose-Headers':
+        'X-RateLimit-Limit, X-RateLimit-Remaining, Retry-After',
       Vary: 'Origin',
     };
   }
@@ -47,11 +52,16 @@ function getCorsHeaders(req: NextRequest): Record<string, string> {
 function jsonWithCors(
   req: NextRequest,
   body: unknown,
-  options?: { status?: number; noStore?: boolean }
+  options?: {
+    status?: number;
+    noStore?: boolean;
+    extraHeaders?: Record<string, string>;
+  }
 ) {
   const headers: Record<string, string> = {
     ...getCorsHeaders(req),
     ...(options?.noStore ? { 'Cache-Control': 'no-store' } : {}),
+    ...(options?.extraHeaders ?? {}),
   };
   return NextResponse.json(body, {
     status: options?.status ?? 200,
@@ -72,6 +82,70 @@ export interface DeckGenerationJob {
 
 declare global {
   var __myquisGenerationJobs: Map<string, DeckGenerationJob> | undefined;
+  var __myquisPreferFastModelUntil: number | undefined;
+  var __myquisRateLimitStore: Map<string, number[]> | undefined;
+}
+
+function getClientIp(req: NextRequest): string {
+  const forwarded = req.headers.get('x-forwarded-for');
+  if (forwarded) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = req.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  return 'local-client';
+}
+
+function consumeRateLimit(ip: string): {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  retryAfterSec: number;
+} {
+  if (!globalThis.__myquisRateLimitStore) {
+    globalThis.__myquisRateLimitStore = new Map<string, number[]>();
+  }
+  const store = globalThis.__myquisRateLimitStore;
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+
+  // Periodic lightweight cleanup to keep memory bounded
+  if (store.size > 500) {
+    for (const [key, timestamps] of store.entries()) {
+      const fresh = timestamps.filter((t) => t > windowStart);
+      if (fresh.length === 0) {
+        store.delete(key);
+      } else {
+        store.set(key, fresh);
+      }
+    }
+  }
+
+  const existing = (store.get(ip) ?? []).filter((t) => t > windowStart);
+  if (existing.length >= RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = existing[0] ?? now;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000)
+    );
+    store.set(ip, existing);
+    return {
+      allowed: false,
+      limit: RATE_LIMIT_MAX_REQUESTS,
+      remaining: 0,
+      retryAfterSec,
+    };
+  }
+
+  const next = [...existing, now];
+  store.set(ip, next);
+  return {
+    allowed: true,
+    limit: RATE_LIMIT_MAX_REQUESTS,
+    remaining: Math.max(0, RATE_LIMIT_MAX_REQUESTS - next.length),
+    retryAfterSec: 0,
+  };
 }
 
 function getJobStore(): Map<string, DeckGenerationJob> {
@@ -239,6 +313,8 @@ function isTransientUpstreamError(err: unknown): boolean {
     lower.includes('503') ||
     lower.includes('502') ||
     lower.includes('504') ||
+    lower.includes('500') ||
+    lower.includes('internal') ||
     lower.includes('unavailable') ||
     lower.includes('high demand') ||
     lower.includes('overloaded') ||
@@ -246,12 +322,40 @@ function isTransientUpstreamError(err: unknown): boolean {
     lower.includes('429') ||
     lower.includes('econnreset') ||
     lower.includes('etimedout') ||
+    lower.includes('upstream_timeout') ||
+    lower.includes('timeout') ||
     lower.includes('fetch failed')
+  );
+}
+
+function isAuthOrFatalInputError(err: unknown): boolean {
+  const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    lower.includes('api_key') ||
+    lower.includes('api key') ||
+    lower.includes('401') ||
+    lower.includes('403') ||
+    lower.includes('password') ||
+    lower.includes('encrypted')
   );
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('UPSTREAM_TIMEOUT')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function mapGeminiError(err: unknown): { status: number; message: string } {
@@ -328,106 +432,172 @@ async function executeDeckGeneration(params: {
   });
   const systemInstruction = buildQuizSystemInstruction();
 
-  const invokeModelStream = async (
-    modelName: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite'
-  ) => {
-    const baseConfig = {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: deckResponseSchema,
-    };
-    const streamResp = await ai.models.generateContentStream({
-      model: modelName,
-      contents: [{ role: 'user', parts: params.parts }],
-      config:
-        modelName === 'gemini-4-hydrogen'
-          ? {
-              ...baseConfig,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-            }
-          : baseConfig,
-    });
-
-    let accumulated = '';
-    let sentWritingProgress = false;
-
-    for await (const chunk of streamResp) {
-      const piece = chunk.text ?? '';
-      if (piece) {
-        accumulated += piece;
-        if (!sentWritingProgress) {
-          sentWritingProgress = true;
-          params.onProgress(
-            1,
-            'Menyusun kategori, soal analitis, pengecoh logis, dan kunci jawaban...'
-          );
-        }
-      }
-    }
-    return accumulated;
+  type AttemptPlan = {
+    model: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+    useSchema: boolean;
+    delayMs: number;
+    timeoutMs: number;
+    step: number;
+    message: string;
   };
 
-  const runGenerationPass = async () => {
-    try {
-      return await invokeModelStream('gemini-4-hydrogen');
-    } catch (firstErr) {
-      if (!isTransientUpstreamError(firstErr)) throw firstErr;
-      params.onProgress(
-        0,
-        'Server AI sedang padat, mencoba koneksi ulang otomatis...'
-      );
-      await sleep(1500);
-      try {
-        return await invokeModelStream('gemini-4-hydrogen');
-      } catch (secondErr) {
-        if (!isTransientUpstreamError(secondErr)) throw secondErr;
-        params.onProgress(
-          1,
-          'Mengalihkan ke jalur AI cadangan agar penyusunan tetap berjalan...'
-        );
-        await sleep(800);
-        return await invokeModelStream('gemini-3.5-flash-lite');
-      }
-    }
-  };
+  const isStatelessServerless =
+    process.env.VERCEL === '1' || process.env.NETLIFY === 'true';
+  const preferFastModel =
+    isStatelessServerless ||
+    (typeof globalThis.__myquisPreferFastModelUntil === 'number' &&
+      Date.now() < globalThis.__myquisPreferFastModelUntil);
 
-  let accumulated = await runGenerationPass();
-  let parsedJson: unknown = null;
+  const fastAttempts: AttemptPlan[] = [
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSchema: true,
+      delayMs: 0,
+      timeoutMs: 45_000,
+      step: 0,
+      message: 'Membaca dokumen dan memetakan topik materi...',
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSchema: true,
+      delayMs: 1500,
+      timeoutMs: 45_000,
+      step: 1,
+      message: 'Server AI sedang padat, mencoba koneksi ulang otomatis...',
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSchema: true,
+      delayMs: 3000,
+      timeoutMs: 45_000,
+      step: 1,
+      message: 'Menyusun kategori, soal analitis, dan kunci jawaban...',
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSchema: false,
+      delayMs: 4000,
+      timeoutMs: 45_000,
+      step: 1,
+      message: 'Menyusun bank soal dengan format JSON adaptif...',
+    },
+    {
+      model: 'gemini-4-hydrogen',
+      useSchema: true,
+      delayMs: 2500,
+      timeoutMs: 32_000,
+      step: 1,
+      message: 'Mencoba jalur AI cadangan untuk menyelesaikan bank soal...',
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      useSchema: false,
+      delayMs: 5000,
+      timeoutMs: 45_000,
+      step: 1,
+      message: 'Melakukan percobaan pemulihan akhir...',
+    },
+  ];
 
-  try {
-    if (!accumulated.trim()) {
-      throw new Error('EMPTY_RESPONSE');
-    }
-    parsedJson = extractJsonPayload(accumulated);
-  } catch {
-    params.onProgress(
-      1,
-      'Memeriksa ulang kelengkapan struktur soal dan menyempurnakan JSON...'
+  const primaryFirstAttempts: AttemptPlan[] = [
+    {
+      model: 'gemini-4-hydrogen',
+      useSchema: true,
+      delayMs: 0,
+      timeoutMs: 28_000,
+      step: 0,
+      message: 'Membaca dokumen dan memetakan topik materi...',
+    },
+    ...fastAttempts.slice(0, 4).map((p, idx) => ({
+      ...p,
+      delayMs: idx === 0 ? 800 : p.delayMs,
+      step: 1,
+    })),
+  ];
+
+  const attemptPlans = preferFastModel ? fastAttempts : primaryFirstAttempts;
+
+  const invokeModel = async (plan: AttemptPlan): Promise<string> => {
+    const config =
+      plan.model === 'gemini-4-hydrogen'
+        ? {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            ...(plan.useSchema ? { responseSchema: deckResponseSchema } : {}),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          }
+        : {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            ...(plan.useSchema ? { responseSchema: deckResponseSchema } : {}),
+          };
+
+    const response = await withTimeout(
+      ai.models.generateContent({
+        model: plan.model,
+        contents: [{ role: 'user', parts: params.parts }],
+        config,
+      }),
+      plan.timeoutMs
     );
-    accumulated = await runGenerationPass();
-    if (!accumulated.trim()) {
-      throw new Error(
-        'USER_FACING:Model AI mengembalikan respons kosong. Coba unggah ulang atau pilih jumlah soal 10.'
-      );
+
+    return response.text ?? '';
+  };
+
+  let lastErr: unknown = null;
+
+  for (const plan of attemptPlans) {
+    if (plan.delayMs > 0) {
+      await sleep(plan.delayMs);
     }
+    params.onProgress(plan.step, plan.message);
+
     try {
-      parsedJson = extractJsonPayload(accumulated);
-    } catch {
-      throw new Error(
-        'USER_FACING:Hasil JSON dari AI terpotong atau tidak terbaca. Coba pilih jumlah soal 10 atau unggah dokumen yang lebih ringkas.'
+      const rawText = await invokeModel(plan);
+      if (!rawText.trim()) {
+        lastErr = new Error('EMPTY_RESPONSE');
+        continue;
+      }
+
+      const parsedJson = extractJsonPayload(rawText);
+      params.onProgress(
+        2,
+        'Memvalidasi konsistensi kunci jawaban dan ringkasan materi...'
       );
+      return normalizeGeneratedDeck(parsedJson, {
+        overrideTitle: params.customTitle,
+        sourceFileName: params.fileName,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (plan.model === 'gemini-4-hydrogen' && isTransientUpstreamError(err)) {
+        globalThis.__myquisPreferFastModelUntil = Date.now() + 2 * 60 * 1000;
+      }
+      if (isAuthOrFatalInputError(err)) {
+        throw err;
+      }
+      const lower = (err instanceof Error ? err.message : String(err)).toLowerCase();
+      const isSchemaOrParseError =
+        !isTransientUpstreamError(err) &&
+        (lower.includes('json') ||
+          lower.includes('400') ||
+          lower.includes('invalid') ||
+          lower.includes('kategori') ||
+          lower.includes('soal'));
+
+      if (!isTransientUpstreamError(err) && !isSchemaOrParseError) {
+        throw err;
+      }
     }
   }
 
-  params.onProgress(
-    2,
-    'Memvalidasi konsistensi kunci jawaban dan ringkasan materi...'
-  );
+  if (lastErr) {
+    throw lastErr;
+  }
 
-  return normalizeGeneratedDeck(parsedJson, {
-    overrideTitle: params.customTitle,
-    sourceFileName: params.fileName,
-  });
+  throw new Error(
+    'USER_FACING:Model AI belum berhasil menyusun bank soal. Silakan coba klik "Susun Bank Soal dari Dokumen" kembali.'
+  );
 }
 
 async function runBackgroundJob(params: {
@@ -540,31 +710,26 @@ export async function POST(req: NextRequest) {
       req,
       {
         error:
-          'Permintaan unggahan tidak terbaca (pastikan ukuran file di bawah 15 MB dan format .pdf, .txt, atau .md).',
+          'Permintaan unggahan tidak terbaca (pastikan ukuran file di bawah 4 MB dan format .pdf, .txt, atau .md).',
       },
       { status: 400 }
     );
   }
 
   const fileEntry = formData.get('file');
-  if (!(fileEntry instanceof File)) {
+  const rawTextEntry = formData.get('rawText');
+  const pastedText =
+    typeof rawTextEntry === 'string' ? rawTextEntry.trim() : '';
+
+  if (!(fileEntry instanceof File) && pastedText.length === 0) {
     return jsonWithCors(
       req,
       {
-        error: 'File dokumen wajib dipilih sebelum membuat paket kuis.',
+        error:
+          'Pilih file dokumen materi atau tempel teks catatan sebelum menyusun bank soal.',
       },
       { status: 400 }
     );
-  }
-
-  const validation = validateUploadedDocumentMeta({
-    name: fileEntry.name,
-    size: fileEntry.size,
-    type: fileEntry.type,
-  });
-
-  if (!validation.ok) {
-    return jsonWithCors(req, { error: validation.error }, { status: 400 });
   }
 
   const customTitle = sanitizeOptionalInput(formData.get('title'));
@@ -572,49 +737,189 @@ export async function POST(req: NextRequest) {
   const questionCount = clampQuestionCount(formData.get('questionCount'));
   const focus: QuizFocusMode = sanitizeFocusMode(formData.get('focus'));
 
-  const promptText = buildQuizGenerationPrompt({
-    fileName: validation.meta.fileName,
-    customTitle,
-    questionCount,
-    focus,
-    referenceLabel,
-  });
+  let existingCategories: { id: string; title: string }[] | undefined;
+  const rawExistingCats = formData.get('existingCategories');
+  if (typeof rawExistingCats === 'string' && rawExistingCats.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawExistingCats);
+      if (Array.isArray(parsed)) {
+        existingCategories = parsed
+          .filter(
+            (c): c is { id: string; title: string } =>
+              Boolean(
+                c &&
+                  typeof c === 'object' &&
+                  typeof c.id === 'string' &&
+                  typeof c.title === 'string' &&
+                  c.id.trim().length > 0 &&
+                  c.title.trim().length > 0
+              )
+          )
+          .slice(0, 20)
+          .map((c) => ({ id: c.id.trim(), title: c.title.trim() }));
+      }
+    } catch {
+      // Ignore malformed existingCategories hint
+    }
+  }
 
   const parts: GenerationPart[] = [];
+  let sourceFileName = 'Catatan Tempel Mandiri';
 
-  if (validation.meta.kind === 'pdf') {
-    const buffer = Buffer.from(await fileEntry.arrayBuffer());
-    parts.push({
-      inlineData: {
-        data: buffer.toString('base64'),
-        mimeType: 'application/pdf',
-      },
+  if (fileEntry instanceof File) {
+    const rawBuffer = Buffer.from(await fileEntry.arrayBuffer());
+    const headerAscii = rawBuffer.subarray(0, 1024).toString('ascii');
+    const looksLikePdfBytes = headerAscii.includes('%PDF-');
+
+    let validation = validateUploadedDocumentMeta({
+      name: fileEntry.name,
+      size: rawBuffer.length || fileEntry.size,
+      type: fileEntry.type,
     });
-    parts.push({ text: promptText });
-  } else {
-    const rawText = (await fileEntry.text()).trim();
-    if (rawText.length < 40) {
+
+    if (
+      !validation.ok &&
+      looksLikePdfBytes &&
+      rawBuffer.length > 0 &&
+      rawBuffer.length <= MAX_UPLOAD_BYTES
+    ) {
+      const cleanName = fileEntry.name.trim() || 'dokumen-materi.pdf';
+      validation = {
+        ok: true,
+        meta: {
+          kind: 'pdf',
+          mimeType: 'application/pdf',
+          fileName: cleanName.toLowerCase().endsWith('.pdf')
+            ? cleanName
+            : `${cleanName}.pdf`,
+        },
+      };
+    }
+
+    if (!validation.ok) {
+      return jsonWithCors(req, { error: validation.error }, { status: 400 });
+    }
+
+    if (validation.meta.kind === 'pdf' && !looksLikePdfBytes) {
       return jsonWithCors(
         req,
         {
           error:
-            'Isi teks dokumen terlalu singkat (kurang dari 40 karakter) untuk disusun menjadi paket soal.',
+            'Isi file tidak dikenali sebagai PDF yang valid. Pastikan file tidak rusak atau coba simpan ulang sebagai PDF.',
         },
         { status: 400 }
       );
     }
+
+    sourceFileName = validation.meta.fileName;
+    const promptText = buildQuizGenerationPrompt({
+      fileName: sourceFileName,
+      customTitle,
+      questionCount,
+      focus,
+      referenceLabel,
+      existingCategories,
+    });
+
+    if (validation.meta.kind === 'pdf') {
+      parts.push({
+        inlineData: {
+          data: rawBuffer.toString('base64'),
+          mimeType: 'application/pdf',
+        },
+      });
+      parts.push({ text: promptText });
+    } else {
+      const rawText = rawBuffer.toString('utf8').trim();
+      if (rawText.length < 40) {
+        return jsonWithCors(
+          req,
+          {
+            error:
+              'Isi teks dokumen terlalu singkat (kurang dari 40 karakter) untuk disusun menjadi paket soal.',
+          },
+          { status: 400 }
+        );
+      }
+      const clippedText =
+        rawText.length > MAX_TEXT_CHARS
+          ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[Catatan: Dokumen dipotong sebagian karena ukuran sangat panjang.]`
+          : rawText;
+
+      parts.push({
+        text: `${promptText}\n\n=== ISI DOKUMEN (${sourceFileName}) ===\n${clippedText}`,
+      });
+    }
+  } else {
+    if (pastedText.length < 40) {
+      return jsonWithCors(
+        req,
+        {
+          error:
+            'Teks catatan terlalu singkat (minimal 40 karakter) agar AI dapat menyusun soal yang bermutu.',
+        },
+        { status: 400 }
+      );
+    }
+    const textBytes = Buffer.byteLength(pastedText, 'utf8');
+    if (textBytes > MAX_UPLOAD_BYTES) {
+      return jsonWithCors(
+        req,
+        {
+          error:
+            'Teks yang ditempel melebihi batas aman 4 MB. Potong menjadi beberapa bagian lalu gabungkan ke paket yang sama.',
+        },
+        { status: 400 }
+      );
+    }
+
+    sourceFileName = customTitle
+      ? `${customTitle}.txt`
+      : 'Catatan Tempel Mandiri';
+    const promptText = buildQuizGenerationPrompt({
+      fileName: sourceFileName,
+      customTitle,
+      questionCount,
+      focus,
+      referenceLabel,
+      existingCategories,
+    });
     const clippedText =
-      rawText.length > MAX_TEXT_CHARS
-        ? `${rawText.slice(0, MAX_TEXT_CHARS)}\n\n[Catatan: Dokumen dipotong sebagian karena ukuran sangat panjang.]`
-        : rawText;
+      pastedText.length > MAX_TEXT_CHARS
+        ? `${pastedText.slice(0, MAX_TEXT_CHARS)}\n\n[Catatan: Teks dipotong sebagian karena ukuran sangat panjang.]`
+        : pastedText;
 
     parts.push({
-      text: `${promptText}\n\n=== ISI DOKUMEN (${validation.meta.fileName}) ===\n${clippedText}`,
+      text: `${promptText}\n\n=== CATATAN MATERI ===\n${clippedText}`,
     });
   }
 
-  // Default async job mode on persistent Node servers (Cloud Run/AI Studio/Railway/Render);
-  // automatically use sync JSON on stateless serverless functions (Vercel/Netlify) where background jobs don't share memory across requests.
+  // Enforce public API rate limit (15 requests / hour / IP) after input validation
+  const rateLimit = consumeRateLimit(getClientIp(req));
+  const rateHeaders: Record<string, string> = {
+    'X-RateLimit-Limit': String(rateLimit.limit),
+    'X-RateLimit-Remaining': String(rateLimit.remaining),
+  };
+  if (!rateLimit.allowed) {
+    const waitMinutes = Math.max(1, Math.ceil(rateLimit.retryAfterSec / 60));
+    return jsonWithCors(
+      req,
+      {
+        error: `Batas kuota pembuatan soal AI tercapai (${rateLimit.limit} kali per jam). Coba kembali dalam sekitar ${waitMinutes} menit, atau susun soal lewat Mode Manual.`,
+      },
+      {
+        status: 429,
+        noStore: true,
+        extraHeaders: {
+          ...rateHeaders,
+          'Retry-After': String(rateLimit.retryAfterSec),
+        },
+      }
+    );
+  }
+
+  // Default async job mode on persistent Node servers;
+  // automatically use sync JSON on stateless serverless functions (Vercel/Netlify).
   const isServerlessStateless =
     process.env.VERCEL === '1' || process.env.NETLIFY === 'true';
   const jobMode = isServerlessStateless
@@ -623,7 +928,7 @@ export async function POST(req: NextRequest) {
   if (jobMode !== 'sync') {
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
     const now = Date.now();
-    const initialMessage = 'Mengirim dokumen dan memetakan topik materi...';
+    const initialMessage = 'Mengirim materi dan memetakan topik utama...';
 
     getJobStore().set(jobId, {
       jobId,
@@ -639,7 +944,7 @@ export async function POST(req: NextRequest) {
       apiKey,
       parts,
       customTitle,
-      fileName: validation.meta.fileName,
+      fileName: sourceFileName,
     });
 
     return jsonWithCors(
@@ -650,30 +955,38 @@ export async function POST(req: NextRequest) {
         step: 0,
         message: initialMessage,
       },
-      { status: 202, noStore: true }
+      { status: 202, noStore: true, extraHeaders: rateHeaders }
     );
   }
 
-  // Optional sync JSON fallback (without forbidden HTTP/2 Connection headers)
+  // Sync JSON response (Vercel / Netlify)
   try {
     const deck = await executeDeckGeneration({
       apiKey,
       parts,
       customTitle,
-      fileName: validation.meta.fileName,
+      fileName: sourceFileName,
       onProgress: () => {},
     });
-    return jsonWithCors(req, { deck }, { status: 200, noStore: true });
+    return jsonWithCors(
+      req,
+      { deck },
+      { status: 200, noStore: true, extraHeaders: rateHeaders }
+    );
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     if (rawMsg.startsWith('USER_FACING:')) {
       return jsonWithCors(
         req,
         { error: rawMsg.slice('USER_FACING:'.length) },
-        { status: 500 }
+        { status: 500, extraHeaders: rateHeaders }
       );
     }
     const mapped = mapGeminiError(err);
-    return jsonWithCors(req, { error: mapped.message }, { status: mapped.status });
+    return jsonWithCors(
+      req,
+      { error: mapped.message },
+      { status: mapped.status, extraHeaders: rateHeaders }
+    );
   }
 }

@@ -12,20 +12,40 @@ import {
 } from 'lucide-react';
 import type { StudyDeck } from '../data/quiz-data';
 import type { SessionScope } from '../lib/quiz-engine';
+import { RichText } from './RichText';
 
 interface StudyHubViewProps {
   deck: StudyDeck | null;
+  initialCategoryId?: string | null;
   onStartQuizFromStudy: (scope: SessionScope) => void;
   onOpenCreator: () => void;
 }
 
 export function StudyHubView({
   deck,
+  initialCategoryId,
   onStartQuizFromStudy,
   onOpenCreator,
 }: StudyHubViewProps) {
   const modules = deck?.studyModules ?? [];
-  const [activeId, setActiveId] = useState(modules[0]?.id ?? '');
+  const [activeId, setActiveId] = useState(() => {
+    if (!deck || deck.studyModules.length === 0) return '';
+    if (initialCategoryId) {
+      const catIndex = deck.categories.findIndex((c) => c.id === initialCategoryId);
+      const cat = catIndex >= 0 ? deck.categories[catIndex] : null;
+      const matched =
+        (catIndex >= 0 ? deck.studyModules[catIndex] : null) ??
+        (cat
+          ? deck.studyModules.find(
+              (m) =>
+                m.badgeLabel.toLowerCase() === cat.code.toLowerCase() ||
+                m.title.toLowerCase().includes(cat.title.toLowerCase())
+            )
+          : null);
+      if (matched) return matched.id;
+    }
+    return deck.studyModules[0].id;
+  });
   const [showPdfPreview, setShowPdfPreview] = useState(false);
 
   if (!deck || modules.length === 0) {
@@ -39,8 +59,8 @@ export function StudyHubView({
             Ringkasan Materi Belum Tersedia
           </h1>
           <p className="mx-auto max-w-lg text-sm leading-relaxed text-slate-600">
-            Unggah dokumen belajar (.pdf, .txt, atau .md) atau buat paket soal
-            manual terlebih dahulu agar ringkasan konsep tiap bab tersusun di sini.
+            Unggah dokumen belajar (.pdf, .txt, atau .md), tempel catatan, atau
+            buat paket soal manual agar ringkasan konsep tiap bab tersusun di sini.
           </p>
           <div className="pt-2">
             <button
@@ -77,8 +97,8 @@ export function StudyHubView({
             Ringkasan Materi &amp; {deck.referenceLabel}
           </h1>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600">
-            Peta konsep terstruktur tiap bab untuk meninjau intisari materi sebelum
-            mulai berlatih soal.
+            Peta konsep terstruktur tiap bab untuk meninjau intisari materi
+            sebelum mulai berlatih soal.
           </p>
         </div>
 
@@ -90,7 +110,10 @@ export function StudyHubView({
               aria-expanded={showPdfPreview}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
             >
-              <FileText className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+              <FileText
+                className="h-4 w-4 text-emerald-700"
+                aria-hidden="true"
+              />
               <span>
                 {showPdfPreview ? 'Tutup Pembaca PDF' : 'Lihat Dokumen PDF'}
               </span>
@@ -173,9 +196,9 @@ export function StudyHubView({
             <h2 className="mt-1.5 font-display text-2xl font-bold text-slate-900">
               {activeModule.title}
             </h2>
-            <p className="mt-2.5 max-w-3xl text-sm leading-relaxed text-slate-600">
-              {activeModule.summary}
-            </p>
+            <div className="mt-2.5 max-w-3xl text-sm leading-relaxed text-slate-600">
+              <RichText content={activeModule.summary} />
+            </div>
           </div>
 
           <button
@@ -198,9 +221,9 @@ export function StudyHubView({
               <h3 className="text-sm font-bold text-slate-900">
                 0{idx + 1}. {point.heading}
               </h3>
-              <p className="mt-2 text-sm leading-relaxed text-slate-700">
-                {point.detail}
-              </p>
+              <div className="mt-2 text-sm leading-relaxed text-slate-700">
+                <RichText content={point.detail} />
+              </div>
             </div>
           ))}
         </div>
@@ -208,17 +231,21 @@ export function StudyHubView({
         {/* Highlight Reference */}
         <div className="mt-6 rounded-xl border border-emerald-200 bg-emerald-50/60 p-5">
           <div className="flex items-center gap-2 text-xs font-semibold text-emerald-900">
-            <BookOpenCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            <BookOpenCheck
+              className="h-4 w-4 text-emerald-700"
+              aria-hidden="true"
+            />
             <span>
               {deck.referenceLabel} · {activeModule.dalilHighlight.source}
             </span>
           </div>
-          <p className="mt-2 text-sm italic leading-relaxed text-emerald-950">
-            {activeModule.dalilHighlight.quote}
-          </p>
-          <p className="mt-2.5 text-xs font-medium text-emerald-900">
-            Intisari: {activeModule.dalilHighlight.takeaway}
-          </p>
+          <div className="mt-2 text-sm italic leading-relaxed text-emerald-950">
+            <RichText content={activeModule.dalilHighlight.quote} />
+          </div>
+          <div className="mt-2.5 text-xs font-medium text-emerald-900 flex flex-wrap items-baseline gap-1">
+            <span>Intisari:</span>
+            <RichText content={activeModule.dalilHighlight.takeaway} inline />
+          </div>
         </div>
       </motion.section>
     </main>

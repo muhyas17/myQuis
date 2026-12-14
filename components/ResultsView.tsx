@@ -9,11 +9,13 @@ import {
   ChevronDown,
   ChevronUp,
   Home,
+  Printer,
   RotateCcw,
   XCircle,
 } from 'lucide-react';
 import type { QuizQuestion } from '../data/quiz-data';
 import type { AnswerRecord, QuizResultSummary } from '../lib/quiz-engine';
+import { RichText } from './RichText';
 
 interface ResultsViewProps {
   scopeTitle: string;
@@ -76,8 +78,15 @@ export function ResultsView({
         ? 'text-amber-700'
         : 'text-rose-700';
 
+  const modeLabel =
+    summary.mode === 'exam'
+      ? 'Mode Ujian Tertutup'
+      : summary.mode === 'timed'
+        ? 'Mode Tantangan 30d'
+        : 'Mode Latihan Terbimbing';
+
   return (
-    <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:py-12">
+    <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:py-12 print-only-container">
       {/* Score Summary Card */}
       <motion.section
         initial={{ opacity: 0, y: 12 }}
@@ -89,10 +98,7 @@ export function ResultsView({
           <div>
             <p className="text-xs font-medium text-slate-500">
               Hasil Evaluasi{deckTitle ? ` · ${deckTitle}` : ''} · {scopeTitle}{' '}
-              ·{' '}
-              {summary.mode === 'timed'
-                ? 'Mode Tantangan Waktu'
-                : 'Mode Latihan Terbimbing'}
+              · {modeLabel}
             </p>
             <h1 className="mt-2 font-display text-3xl font-bold text-slate-900 sm:text-4xl">
               {summary.gradeLabel}
@@ -168,11 +174,11 @@ export function ResultsView({
         </div>
 
         {/* Action Buttons */}
-        <div className="mt-6 flex flex-wrap items-center gap-3">
+        <div className="mt-6 flex flex-wrap items-center gap-3 no-print">
           <button
             type="button"
             onClick={onRetry}
-            className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 transition-colors whitespace-nowrap"
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 transition-colors whitespace-nowrap"
           >
             <RotateCcw className="h-4 w-4" aria-hidden="true" />
             <span>Ulangi Kuis Ini</span>
@@ -181,7 +187,7 @@ export function ResultsView({
             <button
               type="button"
               onClick={() => onRetryWrong(wrongQuestions)}
-              className="inline-flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-5 py-2.5 text-sm font-semibold text-rose-900 hover:bg-rose-100 transition-colors whitespace-nowrap"
+              className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 px-5 py-2.5 text-sm font-semibold text-rose-900 hover:bg-rose-100 transition-colors whitespace-nowrap"
             >
               <RotateCcw className="h-4 w-4 text-rose-700" aria-hidden="true" />
               <span>Ulangi Soal Salah ({wrongQuestions.length})</span>
@@ -190,7 +196,7 @@ export function ResultsView({
           <button
             type="button"
             onClick={onBackHome}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
           >
             <Home className="h-4 w-4" aria-hidden="true" />
             <span>Pilih Kategori Lain</span>
@@ -198,10 +204,18 @@ export function ResultsView({
           <button
             type="button"
             onClick={onOpenStudyHub}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors whitespace-nowrap"
           >
             <BookOpen className="h-4 w-4" aria-hidden="true" />
             <span>Pelajari Materi</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+          >
+            <Printer className="h-4 w-4" aria-hidden="true" />
+            <span>Cetak Hasil</span>
           </button>
         </div>
       </motion.section>
@@ -217,7 +231,7 @@ export function ResultsView({
           <div
             role="group"
             aria-label="Filter pembahasan soal"
-            className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-100 p-1 gap-1"
+            className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-100 p-1 gap-1 no-print"
           >
             {(
               [
@@ -259,18 +273,14 @@ export function ResultsView({
             filteredItems.map(({ index, question, answer }) => {
               const isExpanded = expandedId === question.id;
               const isCorrect = answer?.isCorrect ?? false;
-              const userChoiceLabel =
+              const hasAnswer =
                 answer?.selectedIndex !== null &&
-                answer?.selectedIndex !== undefined
-                  ? `${OPTION_LETTERS[answer.selectedIndex]}. ${
-                      question.options[answer.selectedIndex]
-                    }`
-                  : 'Tidak dijawab (waktu habis)';
+                answer?.selectedIndex !== undefined;
 
               return (
                 <article
                   key={question.id}
-                  className="rounded-2xl border border-slate-200 bg-white overflow-hidden"
+                  className="rounded-2xl border border-slate-200 bg-white overflow-hidden print-avoid-break"
                 >
                   <button
                     type="button"
@@ -305,13 +315,13 @@ export function ResultsView({
                             {isCorrect ? 'Benar' : 'Kurang Tepat'}
                           </span>
                         </p>
-                        <p className="mt-1 text-sm font-semibold text-slate-900 line-clamp-2">
-                          {question.prompt}
-                        </p>
+                        <div className="mt-1 text-sm font-semibold text-slate-900">
+                          <RichText content={question.prompt} />
+                        </div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3 shrink-0">
+                    <div className="flex items-center gap-3 shrink-0 no-print">
                       <span className="font-mono text-xs font-semibold tabular-nums text-slate-500">
                         +{answer?.pointsEarned ?? 0}
                       </span>
@@ -334,7 +344,17 @@ export function ResultsView({
                             isCorrect ? 'text-emerald-800' : 'text-rose-800'
                           }`}
                         >
-                          {userChoiceLabel}
+                          {hasAnswer ? (
+                            <>
+                              {OPTION_LETTERS[answer!.selectedIndex!]}.{' '}
+                              <RichText
+                                content={question.options[answer!.selectedIndex!]}
+                                inline
+                              />
+                            </>
+                          ) : (
+                            'Tidak dijawab'
+                          )}
                         </p>
                       </div>
 
@@ -345,7 +365,10 @@ export function ResultsView({
                           </span>
                           <p className="mt-0.5 font-medium text-emerald-800">
                             {OPTION_LETTERS[question.correctIndex]}.{' '}
-                            {question.options[question.correctIndex]}
+                            <RichText
+                              content={question.options[question.correctIndex]}
+                              inline
+                            />
                           </p>
                         </div>
                       )}
@@ -354,19 +377,21 @@ export function ResultsView({
                         <p className="text-xs font-semibold text-emerald-900">
                           {referenceLabel} · {question.dalilRef}
                         </p>
-                        <p className="mt-1 text-xs italic text-emerald-950 leading-relaxed">
-                          {question.dalilText}
-                        </p>
+                        <div className="mt-1 text-xs text-emerald-950 leading-relaxed">
+                          <RichText content={question.dalilText} />
+                        </div>
                       </div>
 
-                      <p className="text-xs sm:text-sm leading-relaxed text-slate-700">
-                        {question.explanation}
-                      </p>
+                      <div className="text-xs sm:text-sm leading-relaxed text-slate-700">
+                        <RichText content={question.explanation} />
+                      </div>
 
                       {question.analysisSteps.length > 0 && (
                         <ol className="list-decimal pl-5 space-y-1 text-xs leading-relaxed text-slate-600">
                           {question.analysisSteps.map((step, stepIdx) => (
-                            <li key={stepIdx}>{step}</li>
+                            <li key={stepIdx}>
+                              <RichText content={step} inline />
+                            </li>
                           ))}
                         </ol>
                       )}

@@ -1,3 +1,4 @@
+import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
 import type {
   AccentColor,
   DifficultyLevel,
@@ -9,11 +10,13 @@ import type {
 import type { QuizHistoryEntry } from './quiz-engine';
 
 export const BACKUP_SCHEMA_VERSION = 1;
+export const MAX_SHARE_TOKEN_LENGTH = 12_000;
 const LEGACY_BUILT_IN_ID = 'built-in-fikih-munakahat';
 const DB_NAME = 'munakahat_quiz_db_v1';
 const STORE_NAME = 'decks';
 const CUSTOM_DECKS_KEY = 'custom_decks';
 const LOCAL_FALLBACK_KEY = 'munakahat_custom_decks_fallback_v1';
+const BACKUP_META_KEY = 'myquis_backup_meta_v1';
 
 const ACCENT_PALETTE: AccentColor[] = [
   'emerald',
@@ -29,6 +32,11 @@ export interface BackupBundle {
   decks: StudyDeck[];
   history: QuizHistoryEntry[];
   bookmarks: string[];
+}
+
+export interface BackupTrackingMeta {
+  lastExportedAt: string | null;
+  changesSinceBackup: number;
 }
 
 function asNonEmptyString(val: unknown, fallback: string): string {
@@ -56,6 +64,46 @@ function sanitizeAccent(val: unknown, index: number): AccentColor {
     return val;
   }
   return ACCENT_PALETTE[index % ACCENT_PALETTE.length];
+}
+
+export function createBlankCategory(params: {
+  index: number;
+  title?: string;
+}): QuizCategory {
+  const n = params.index;
+  return {
+    id: `topik-${Date.now()}-${n}`,
+    code: `Topik ${n}`,
+    title: params.title?.trim() || `Materi Topik ${n}`,
+    subtitle: 'Ringkasan konsep dan latihan terarah',
+    chapterRef: `Bagian ${n}`,
+    description: 'Kumpulan soal dan intisari pembahasan topik ini.',
+    accentColor: ACCENT_PALETTE[(n - 1) % ACCENT_PALETTE.length],
+  };
+}
+
+export function createBlankStudyModule(params: {
+  deckId: string;
+  category: QuizCategory;
+}): StudySection {
+  return {
+    id: `${params.deckId}-study-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    badgeLabel: params.category.code,
+    title: params.category.title,
+    kitabPages: params.category.chapterRef,
+    summary: `Ringkasan konsep inti untuk ${params.category.title}.`,
+    keyPoints: [
+      {
+        heading: 'Poin Inti 1',
+        detail: 'Tambahkan ringkasan materi atau rumus penting di sini.',
+      },
+    ],
+    dalilHighlight: {
+      source: 'Intisari Materi',
+      quote: 'Kuasai konsep inti terlebih dahulu sebelum berlatih soal.',
+      takeaway: 'Gunakan ringkasan ini sebagai pengingat cepat sebelum kuis.',
+    },
+  };
 }
 
 export function createBlankQuestion(params: {
@@ -95,9 +143,9 @@ export function createBlankManualDeck(title = 'Paket Materi Manual Baru'): Study
   return {
     id: deckId,
     title,
-    subtitle: '1 Topik · 1 Soal · Paket Buatan Sendiri',
+    subtitle: '1 Kategori · 1 Soal · Paket Buatan Sendiri',
     description:
-      'Paket kuis buatan sendiri yang dapat disunting, ditambah soalnya, dan dibagikan lewat cadangan JSON.',
+      'Paket kuis buatan sendiri yang dapat disunting, ditambah soalnya, dan dibagikan lewat cadangan JSON atau tautan.',
     sourceLabel: 'Catatan Mandiri',
     referenceLabel: 'Referensi & Konsep',
     isBuiltIn: false,
@@ -162,11 +210,27 @@ export function normalizeGeneratedDeck(
       : deckId;
 
   const rawCategories = Array.isArray(obj.categories) ? obj.categories : [];
-  if (rawCategories.length === 0) {
-    throw new Error('Paket materi harus memiliki minimal 1 kategori soal.');
+  const rawQuestions = Array.isArray(obj.questions) ? obj.questions : [];
+  if (rawQuestions.length === 0) {
+    throw new Error('Paket materi harus memiliki minimal 1 butir soal.');
   }
 
-  const categories: QuizCategory[] = rawCategories.map((cat, idx) => {
+  const effectiveRawCategories =
+    rawCategories.length > 0
+      ? rawCategories
+      : [
+          {
+            id: 'topik-1',
+            code: 'Topik 1',
+            title: 'Materi Utama',
+            subtitle: 'Ringkasan konsep dan evaluasi',
+            chapterRef: 'Bagian 1',
+            description: 'Latihan soal dan pemahaman materi dari dokumen sumber.',
+            accentColor: 'emerald',
+          },
+        ];
+
+  const categories: QuizCategory[] = effectiveRawCategories.map((cat, idx) => {
     const c = (cat && typeof cat === 'object'
       ? cat
       : {}) as Record<string, unknown>;
@@ -193,12 +257,11 @@ export function normalizeGeneratedDeck(
   }
   const fallbackCatId = categories[0].id;
 
-  const rawQuestions = Array.isArray(obj.questions) ? obj.questions : [];
-  if (rawQuestions.length === 0) {
-    throw new Error('Paket materi harus memiliki minimal 1 butir soal.');
-  }
+  const seenQuestionIds = new Set<string>();
+  const questions: QuizQuestion[] = [];
 
-  const questions: QuizQuestion[] = rawQuestions.map((qItem, idx) => {
+  for (let idx = 0; idx < rawQuestions.length; idx++) {
+    const qItem = rawQuestions[idx];
     const q = (qItem && typeof qItem === 'object'
       ? qItem
       : {}) as Record<string, unknown>;
@@ -214,17 +277,19 @@ export function normalizeGeneratedDeck(
       : [];
 
     if (rawOpts.length < 2) {
-      throw new Error(`Soal nomor ${idx + 1} memiliki pilihan jawaban kurang dari 2.`);
+      continue;
     }
 
     const boundedOpts = rawOpts.slice(0, 5);
-    const rawCorrect =
+    const parsedCorrect =
       typeof q.correctIndex === 'number' && Number.isInteger(q.correctIndex)
         ? q.correctIndex
-        : 0;
+        : typeof q.correctIndex === 'string' && /^\d+$/.test(q.correctIndex.trim())
+          ? Number.parseInt(q.correctIndex.trim(), 10)
+          : 0;
     const correctIndex = Math.max(
       0,
-      Math.min(rawCorrect, boundedOpts.length - 1)
+      Math.min(parsedCorrect, boundedOpts.length - 1)
     );
 
     const candidateCat = asNonEmptyString(q.categoryId, fallbackCatId);
@@ -247,8 +312,14 @@ export function normalizeGeneratedDeck(
             'Eliminasi pilihan jawaban pengecoh yang tidak sesuai.',
           ];
 
-    return {
-      id: asNonEmptyString(q.id, `${safeDeckId}-q-${idx + 1}`),
+    let qId = asNonEmptyString(q.id, `${safeDeckId}-q-${idx + 1}`);
+    if (seenQuestionIds.has(qId)) {
+      qId = `${safeDeckId}-q-${idx + 1}-${questions.length + 1}`;
+    }
+    seenQuestionIds.add(qId);
+
+    questions.push({
+      id: qId,
       categoryId,
       isOfficialHots: Boolean(q.isOfficialHots),
       officialNumber:
@@ -268,8 +339,12 @@ export function normalizeGeneratedDeck(
         `Jawaban yang benar adalah pilihan ${String.fromCharCode(65 + correctIndex)}.`
       ),
       analysisSteps,
-    };
-  });
+    });
+  }
+
+  if (questions.length === 0) {
+    throw new Error('Tidak ada butir soal valid yang memiliki minimal 2 pilihan jawaban.');
+  }
 
   const rawStudy = Array.isArray(obj.studyModules) ? obj.studyModules : [];
   const studyModules: StudySection[] =
@@ -388,6 +463,98 @@ export function normalizeGeneratedDeck(
   };
 }
 
+export function appendGeneratedContentToDeck(
+  existingDeck: StudyDeck,
+  incomingDeck: StudyDeck
+): StudyDeck {
+  const mergedCategories = existingDeck.categories.map((c) => ({ ...c }));
+  const catIdMap = new Map<string, string>();
+  const existingIds = new Set(mergedCategories.map((c) => c.id));
+  const titleLookup = new Map<string, string>();
+
+  for (const cat of mergedCategories) {
+    titleLookup.set(cat.title.trim().toLowerCase(), cat.id);
+    titleLookup.set(cat.id.trim().toLowerCase(), cat.id);
+  }
+
+  for (const incCat of incomingDeck.categories) {
+    const matchedById = existingIds.has(incCat.id) ? incCat.id : null;
+    const matchedByTitle =
+      titleLookup.get(incCat.title.trim().toLowerCase()) ?? null;
+    const matchedId = matchedById ?? matchedByTitle;
+
+    if (matchedId) {
+      catIdMap.set(incCat.id, matchedId);
+      continue;
+    }
+
+    const nextIndex = mergedCategories.length + 1;
+    let nextId = incCat.id;
+    if (existingIds.has(nextId)) {
+      nextId = `${incCat.id}-${Date.now().toString(36).slice(-4)}`;
+    }
+    existingIds.add(nextId);
+    catIdMap.set(incCat.id, nextId);
+    mergedCategories.push({
+      ...incCat,
+      id: nextId,
+      code: incCat.code || `Topik ${nextIndex}`,
+      accentColor: sanitizeAccent(incCat.accentColor, nextIndex - 1),
+    });
+  }
+
+  const existingQuestionIds = new Set(existingDeck.questions.map((q) => q.id));
+  const batchStamp = Date.now().toString(36);
+  const appendedQuestions: QuizQuestion[] = incomingDeck.questions.map(
+    (q, idx) => {
+      let nextQId = q.id;
+      if (existingQuestionIds.has(nextQId)) {
+        nextQId = `${existingDeck.id}-q-${batchStamp}-${idx + 1}`;
+      }
+      existingQuestionIds.add(nextQId);
+      return {
+        ...q,
+        id: nextQId,
+        categoryId:
+          catIdMap.get(q.categoryId) ?? mergedCategories[0]?.id ?? q.categoryId,
+        options: [...q.options],
+        analysisSteps: [...q.analysisSteps],
+      };
+    }
+  );
+
+  const existingModuleIds = new Set(existingDeck.studyModules.map((m) => m.id));
+  const existingModuleTitles = new Set(
+    existingDeck.studyModules.map((m) => m.title.trim().toLowerCase())
+  );
+  const appendedModules: StudySection[] = incomingDeck.studyModules
+    .filter((m) => !existingModuleTitles.has(m.title.trim().toLowerCase()))
+    .map((m, idx) => {
+      let nextModId = m.id;
+      if (existingModuleIds.has(nextModId)) {
+        nextModId = `${existingDeck.id}-study-${batchStamp}-${idx + 1}`;
+      }
+      existingModuleIds.add(nextModId);
+      return {
+        ...m,
+        id: nextModId,
+        keyPoints: m.keyPoints.map((kp) => ({ ...kp })),
+        dalilHighlight: { ...m.dalilHighlight },
+      };
+    });
+
+  const mergedQuestions = [...existingDeck.questions, ...appendedQuestions];
+  const mergedModules = [...existingDeck.studyModules, ...appendedModules];
+
+  return {
+    ...existingDeck,
+    subtitle: `${mergedCategories.length} Kategori · ${mergedQuestions.length} Soal`,
+    categories: mergedCategories,
+    questions: mergedQuestions,
+    studyModules: mergedModules,
+  };
+}
+
 export function createBackupBundle(params: {
   decks: readonly StudyDeck[];
   history: readonly QuizHistoryEntry[];
@@ -407,9 +574,7 @@ export function createBackupBundle(params: {
       schemaVersion: BACKUP_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       decks: targetDecks,
-      history: params.history.filter(
-        (h) => h.deckId === params.onlyDeckId
-      ),
+      history: params.history.filter((h) => h.deckId === params.onlyDeckId),
       bookmarks: params.bookmarks.filter((b) => targetQIds.has(b)),
     };
   }
@@ -432,22 +597,60 @@ export function parseAndValidateBackup(
   } catch {
     return {
       ok: false,
-      error: 'File bukan JSON yang valid atau rusak.',
+      error: 'Teks atau file bukan JSON yang valid atau rusak.',
     };
   }
 
   if (!parsed || typeof parsed !== 'object') {
     return {
       ok: false,
-      error: 'Struktur file cadangan tidak dikenali.',
+      error: 'Struktur data JSON tidak dikenali.',
     };
   }
 
   const obj = parsed as Record<string, unknown>;
-  if (typeof obj.schemaVersion !== 'number' || obj.schemaVersion > BACKUP_SCHEMA_VERSION) {
+
+  // Support pasting/importing a single raw StudyDeck JSON directly
+  if (
+    typeof obj.schemaVersion !== 'number' &&
+    Array.isArray(obj.questions) &&
+    obj.questions.length > 0
+  ) {
+    try {
+      const deckId = asNonEmptyString(
+        obj.id,
+        `shared-deck-${Date.now()}`
+      );
+      const normalized = normalizeGeneratedDeck(obj, { overrideId: deckId });
+      return {
+        ok: true,
+        bundle: {
+          schemaVersion: BACKUP_SCHEMA_VERSION,
+          exportedAt: new Date().toISOString(),
+          decks: [normalized],
+          history: [],
+          bookmarks: [],
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Paket soal JSON tidak valid.',
+      };
+    }
+  }
+
+  if (
+    typeof obj.schemaVersion !== 'number' ||
+    obj.schemaVersion > BACKUP_SCHEMA_VERSION
+  ) {
     return {
       ok: false,
-      error: 'Versi skema cadangan tidak didukung atau tidak memiliki schemaVersion.',
+      error:
+        'Versi skema cadangan tidak didukung atau tidak memiliki schemaVersion.',
     };
   }
 
@@ -456,7 +659,10 @@ export function parseAndValidateBackup(
   for (let i = 0; i < rawDecks.length; i++) {
     try {
       const rawItem = rawDecks[i] as Record<string, unknown>;
-      const deckId = asNonEmptyString(rawItem?.id, `imported-deck-${Date.now()}-${i}`);
+      const deckId = asNonEmptyString(
+        rawItem?.id,
+        `imported-deck-${Date.now()}-${i}`
+      );
       normalizedDecks.push(
         normalizeGeneratedDeck(rawItem, {
           overrideId: deckId,
@@ -502,6 +708,43 @@ export function parseAndValidateBackup(
       bookmarks: validBookmarks,
     },
   };
+}
+
+export function encodeDeckShareToken(
+  deck: StudyDeck
+): { ok: true; token: string } | { ok: false; reason: 'too-large' } {
+  const shareable: StudyDeck = {
+    ...deck,
+    sourcePdfUrl: undefined,
+    isBuiltIn: false,
+  };
+  const payload = JSON.stringify({
+    v: 1,
+    deck: shareable,
+  });
+  const token = compressToEncodedURIComponent(payload);
+  if (token.length > MAX_SHARE_TOKEN_LENGTH) {
+    return { ok: false, reason: 'too-large' };
+  }
+  return { ok: true, token };
+}
+
+export function decodeDeckShareToken(token: string): StudyDeck | null {
+  if (!token || token.length > MAX_SHARE_TOKEN_LENGTH * 2) return null;
+  try {
+    const json = decompressFromEncodedURIComponent(token.trim());
+    if (!json) return null;
+    const parsed = JSON.parse(json) as { v?: number; deck?: unknown };
+    if (!parsed || typeof parsed !== 'object' || !parsed.deck) return null;
+    const rawDeck = parsed.deck as Record<string, unknown>;
+    const shareId = asNonEmptyString(
+      rawDeck.id,
+      `shared-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    );
+    return normalizeGeneratedDeck(rawDeck, { overrideId: shareId });
+  } catch {
+    return null;
+  }
 }
 
 export function mergeBackupData(
@@ -561,6 +804,43 @@ export function mergeBackupData(
     addedDecks: newDecks.length,
     addedHistory: newHistory.length,
   };
+}
+
+// =========================================================================
+// Backup Metadata Tracking Helpers
+// =========================================================================
+
+export function loadBackupTrackingMeta(): BackupTrackingMeta {
+  if (typeof window === 'undefined') {
+    return { lastExportedAt: null, changesSinceBackup: 0 };
+  }
+  try {
+    const raw = window.localStorage.getItem(BACKUP_META_KEY);
+    if (!raw) return { lastExportedAt: null, changesSinceBackup: 0 };
+    const parsed = JSON.parse(raw) as Partial<BackupTrackingMeta>;
+    return {
+      lastExportedAt:
+        typeof parsed.lastExportedAt === 'string'
+          ? parsed.lastExportedAt
+          : null,
+      changesSinceBackup:
+        typeof parsed.changesSinceBackup === 'number' &&
+        parsed.changesSinceBackup >= 0
+          ? parsed.changesSinceBackup
+          : 0,
+    };
+  } catch {
+    return { lastExportedAt: null, changesSinceBackup: 0 };
+  }
+}
+
+export function saveBackupTrackingMeta(meta: BackupTrackingMeta): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(BACKUP_META_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 // =========================================================================
