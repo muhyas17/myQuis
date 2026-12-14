@@ -24,20 +24,20 @@ const jetbrains = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Fikih Munakahat — Kuis Interaktif ASAS',
+  title: 'myQuis',
   description:
-    'Platform kuis interaktif Fikih Munakahat (Kitab Nikah sampai Talak & Rujuk) dengan sistem skor kombo, analisis dalil shahih, dan simulasi ujian ASAS.',
+    'Platform Bank Materi & Bank Soal interaktif untuk menyusun soal analitis, latihan terarah, pembahasan terstruktur, dan ringkasan materi.',
   openGraph: {
-    title: 'Fikih Munakahat — Kuis Interaktif ASAS',
+    title: 'myQuis',
     description:
-      'Platform kuis interaktif Fikih Munakahat (Kitab Nikah sampai Talak & Rujuk) dengan sistem skor kombo, analisis dalil shahih, dan simulasi ujian ASAS.',
+      'Platform Bank Materi & Bank Soal interaktif untuk menyusun soal analitis, latihan terarah, pembahasan terstruktur, dan ringkasan materi.',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Fikih Munakahat — Kuis Interaktif ASAS',
+    title: 'myQuis',
     description:
-      'Platform kuis interaktif Fikih Munakahat (Kitab Nikah sampai Talak & Rujuk) dengan sistem skor kombo, analisis dalil shahih, dan simulasi ujian ASAS.',
+      'Platform Bank Materi & Bank Soal interaktif untuk menyusun soal analitis, latihan terarah, pembahasan terstruktur, dan ringkasan materi.',
   },
 };
 
